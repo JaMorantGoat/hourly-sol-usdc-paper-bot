@@ -20,24 +20,40 @@
 //    40 fills over the 136-bar dev window.
 //  - Exposure is continuous and asymmetric: it is a clipped linear
 //    function of the median 12-bar return and breadth (how many symbols
-//    are up over 12 bars), falling roughly twice as fast in a downtrend
-//    as it rises in an uptrend. A confirmed severe downtrend
-//    (median 12-bar return below -2.5%) retreats to the two strongest
-//    defensive names at 25% exposure.
+//    are up over 12 bars), falling roughly three times as fast in a
+//    downtrend as it rises in an uptrend. A confirmed severe downtrend
+//    (median 12-bar return below -1.5% with breadth confirming) retreats
+//    to the two strongest defensive names at 25% exposure. The retreat
+//    threshold was originally -2.5%: on the dev window that never fired
+//    until the median 12-bar return was already -6.9%, a full rotation
+//    after breadth had gone 0/7 at -2.1%, so the bot rode the crash at
+//    momentum weights. -1.5% fires one rotation earlier; in the local
+//    rolling/mirror simulator thresholds from -1.25% to -2% and down
+//    slopes 11-18 all behaved similarly and beat the original, so this
+//    is a plateau, not a tuned point.
 //  - Selection is volatility-adjusted momentum (6/12/24-bar returns,
 //    each scaled by realised hourly volatility), top 4, with stickiness:
 //    a held name still ranked in the top 6 stays, which avoids paying
 //    to swap near-equal names. Weights tilt defensive and scale with
 //    inverse square-root volatility, capped at 24.5% per name.
 //  - One interim brake: if the median 6-bar return is below -3.5%
-//    between rotations, every position is cut to 40% of its size.
-//    Milder interim rules (earlier cuts, rally top-ups) hurt in both
-//    the dev window and its mirror, so this one is deliberately rare.
+//    between rotations, every position is cut to 60% of its size.
+//    Earlier triggers hurt in both the dev window and its mirror, so
+//    this one is deliberately rare; but cutting to 40% (the original
+//    size) sold too much near the trough and paid the round trip to
+//    rebuild at the next rotation — 60% kept the protection and
+//    improved the rolling-window mean margin in local tests.
 //  - A 10% portfolio-drawdown brake scales rotation exposure by 0.6.
 //
 // Order plumbing: sells are sent first and the buys they fund go out on
-// the next bar (a sell's proceeds cannot fund a same-reply buy). Adds
-// need a 4%-of-equity gap, trims a 6% gap, exits are always full.
+// the next bar (a sell's proceeds cannot fund a same-reply buy). The
+// no-trade bands are asymmetric like the exposure: adds need a
+// 6%-of-equity gap (slow to re-risk, most hourly momentum is noise and
+// every add pays ~15 bps), trims only a 3% gap (fast to de-risk when a
+// rotation cuts a target), exits are always full. In the local
+// rolling-72h + sign-flipped-mirror simulator this swap of the original
+// 4%/6% bands improved both the dev window and the median margin over
+// buy-and-hold across windows, with neighbouring band widths similar.
 // Everything is deterministic — no clock, environment or randomness,
 // universe-order tie-breaking, sorted order emission — so the two
 // grading executions produce byte-identical action logs.
@@ -47,8 +63,8 @@ import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.
 const DEFENSIVE: ReadonlySet<string> = new Set(['SOL', 'WETH', 'JITOSOL']);
 const INITIAL_EXPOSURE = 0.6;
 const MAX_NAME_WEIGHT = 0.245;
-const ADD_BAND = 0.04;
-const TRIM_BAND = 0.06;
+const ADD_BAND = 0.06;
+const TRIM_BAND = 0.03;
 const BUY_SLIPPAGE_BPS = 400;
 const SELL_SLIPPAGE_BPS = 600;
 
@@ -114,9 +130,9 @@ function rotationTarget(state: BarsState, drawdownBrake: boolean): Map<string, n
   const median12 = medianOf(symbols.map((s) => horizonReturn(s, 12)));
   const breadth = symbols.filter((s) => horizonReturn(s, 12) > 0).length;
 
-  // Asymmetric exposure: de-risk about twice as fast as re-risk.
+  // Asymmetric exposure: de-risk about three times as fast as re-risk.
   let exposure =
-    0.68 + 11 * Math.min(median12, 0) + 5 * Math.max(median12, 0) + 0.05 * (breadth - 3.5);
+    0.68 + 14 * Math.min(median12, 0) + 5 * Math.max(median12, 0) + 0.05 * (breadth - 3.5);
   exposure = Math.max(0.18, Math.min(0.98, exposure));
   if (drawdownBrake) exposure *= 0.6;
 
@@ -124,7 +140,7 @@ function rotationTarget(state: BarsState, drawdownBrake: boolean): Map<string, n
   for (const held of state.positions.keys()) {
     if ((rankOf.get(held) ?? 99) < 6 && !candidates.includes(held)) candidates.push(held);
   }
-  if (median12 < -0.025) {
+  if (median12 < -0.015) {
     candidates = ranked.filter((s) => DEFENSIVE.has(s)).slice(0, 2);
     exposure = Math.min(exposure, 0.25);
   }
@@ -251,8 +267,13 @@ await runBars({
     for (const bar of batch.bars) {
       const info = state.symbols.get(bar.symbol);
       if (info === undefined) continue;
+      const close = Number(BigInt(bar.c)) / 10 ** info.price_scale;
+      // A zero/negative close (empty pool print) would poison every
+      // log-return, volatility and momentum score with NaN/Infinity;
+      // skip it and keep the last real price as the latest history.
+      if (!(close > 0)) continue;
       const closes = history.get(bar.symbol) ?? [];
-      closes.push(Number(BigInt(bar.c)) / 10 ** info.price_scale);
+      closes.push(close);
       history.set(bar.symbol, closes);
     }
     for (const fill of batch.fills) {
@@ -297,10 +318,13 @@ await runBars({
     }
 
     if (rel >= 12 && rel % 12 === 0) {
+      // No priced symbols: an empty target would liquidate everything
+      // into a data gap. Hold positions until prices return.
+      if (pricedSymbols(state).length === 0) return [];
       return moveToward(state, rotationTarget(state, drawdownBrake));
     }
 
-    // Catastrophic interim brake: cut every position to 40% of its size.
+    // Catastrophic interim brake: cut every position to 60% of its size.
     if (rel >= 6 && rel % 6 === 0 && state.positions.size > 0) {
       const symbols = pricedSymbols(state);
       const median6 = medianOf(symbols.map((s) => horizonReturn(s, 6)));
@@ -311,7 +335,7 @@ await runBars({
       if (median6 < -0.035 && equity > 0 && invested / equity > 0.35) {
         const cut = new Map<string, number>();
         for (const symbol of state.positions.keys()) {
-          cut.set(symbol, (0.4 * heldUsd(state, symbol)) / equity);
+          cut.set(symbol, (0.6 * heldUsd(state, symbol)) / equity);
         }
         return sellOrders(state, cut, true);
       }
